@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+import os
+import sys
+import time
+import secrets
+import boto3
+from botocore.exceptions import ClientError
+
+def generate_uuid_v7():
+    """Генерация идентификатора в формате UUID v7."""
+    timestamp_ms = int(time.time() * 1000)
+    # 48 бит времени
+    t1 = (timestamp_ms >> 16) & 0xFFFFFFFF
+    t2 = timestamp_ms & 0xFFFF
+    # 12 бит случайных данных
+    rand_a = secrets.randbits(12)
+    # 16 бит с вариантом 10 (верхние 2 бита = 10, т.е. 0x8000 - 0xBFFF)
+    rand_b1 = secrets.randbits(14) | 0x8000
+    # 48 бит случайных данных
+    rand_b2 = secrets.randbits(48)
+    
+    return f"{t1:08x}-{t2:04x}-7{rand_a:03x}-{rand_b1:04x}-{rand_b2:012x}"
+
+def get_s3_client():
+    """Инициализация клиента S3 с фиксированными параметрами Yandex Object Storage."""
+    return boto3.client(
+        's3',
+        endpoint_url='https://storage.yandexcloud.net',
+        region_name='ru-central1',
+        aws_access_key_id=os.environ['AWS_ACCESS_KEY_ID'],
+        aws_secret_access_key=os.environ['AWS_SECRET_ACCESS_KEY']
+    )
+
+def object_exists(bucket, key):
+    """Проверка существования объекта в бакете."""
+    client = get_s3_client()
+    try:
+        client.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as e:
+        if e.response['Error']['Code'] == '404':
+            return False
+        raise
+
+def add_album(name):
+    album_id = generate_uuid_v7()
+    client = get_s3_client()
+    meta_bucket = os.environ['META_BUCKET']
+    client.put_object(
+        Bucket=meta_bucket,
+        Key=f"albums/{album_id}",
+        Body=name.encode('utf-8')
+    )
+
+def list_albums():
+    client = get_s3_client()
+    meta_bucket = os.environ['META_BUCKET']
+    paginator = client.get_paginator('list_objects_v2')
+    pages = paginator.paginate(Bucket=meta_bucket, Prefix='albums/')
+    
+    for page in pages:
+        if 'Contents' in page:
+            for obj in page['Contents']:
+                key = obj['Key']
+                if key.startswith('albums/'):
+                    album_id = key[7:]  # len('albums/') == 7
+                    response = client.get_object(Bucket=meta_bucket, Key=key)
+                    name = response['Body'].read().decode('utf-8')
+                    print(f"{album_id}\t{name}")
+
+def add_photo(album_id, photo_name, file_path):
+    if not os.path.isfile(file_path):
+        print(f"Error: File '{file_path}' does not exist or is not a file.", file=sys.stderr)
+        sys.exit(1)
+    
+    meta_bucket = os.environ['META_BUCKET']
+    photos_bucket = os.environ['PHOTOS_BUCKET']
+    client = get_s3_client()
+    
+    if not object_exists(meta_bucket, f"albums/{album_id}"):
+        print(f"Error: Album '{album_id}' not found.", file=sys.stderr)
+        sys.exit(1)
+    
+    photo_id = generate_uuid_v7()
+    
+    # Загрузка файла в публичный бакет
+    with open(file_path, 'rb') as f:
+        client.put_object(
+            Bucket=photos_bucket,
+            Key=f"photos/{photo_id}",
+            Body=f
+        )
+    
+    # Сохранение метаданных в приватный бакет
+    client.put_object(
+        Bucket=meta_bucket,
+        Key=f"photos/{album_id}/{photo_id}",
+        Body=photo_name.encode('utf-8')
+    )
+
+def list_photos(album_id):
+    meta_bucket = os.environ['META_BUCKET']
+    photos_bucket = os.environ['PHOTOS_BUCKET']
+    client = get_s3_client()
+    
+    if not object_exists(meta_bucket, f"albums/{album_id}"):
+        print(f"Error: Album '{album_id}' not found.", file=sys.stderr)
+        sys.exit(1)
+    
+    paginator = client.get_paginator('list_objects_v2')
+    pages = paginator.paginate(Bucket=meta_bucket, Prefix=f"photos/{album_id}/")
+    
+    for page in pages:
+        if 'Contents' in page:
+            for obj in page['Contents']:
+                key = obj['Key']
+                prefix = f"photos/{album_id}/"
+                if key.startswith(prefix):
+                    photo_id = key[len(prefix):]
+                    response = client.get_object(Bucket=meta_bucket, Key=key)
+                    name = response['Body'].read().decode('utf-8')
+                    # Формирование ссылки строго по спецификации задания
+                    url = f"https://{photos_bucket}/photos/{photo_id}"
+                    print(f"{photo_id}\t{name}\t{url}")
+
+def delete_photo(album_id, photo_id):
+    meta_bucket = os.environ['META_BUCKET']
+    photos_bucket = os.environ['PHOTOS_BUCKET']
+    client = get_s3_client()
+    
+    if not object_exists(meta_bucket, f"albums/{album_id}"):
+        print(f"Error: Album '{album_id}' not found.", file=sys.stderr)
+        sys.exit(1)
+        
+    if not object_exists(meta_bucket, f"photos/{album_id}/{photo_id}"):
+        print(f"Error: Photo '{photo_id}' not found in album '{album_id}'.", file=sys.stderr)
+        sys.exit(1)
+        
+    client.delete_object(Bucket=meta_bucket, Key=f"photos/{album_id}/{photo_id}")
+    client.delete_object(Bucket=photos_bucket, Key=f"photos/{photo_id}")
+
+def delete_album(album_id):
+    meta_bucket = os.environ['META_BUCKET']
+    photos_bucket = os.environ['PHOTOS_BUCKET']
+    client = get_s3_client()
+    
+    if not object_exists(meta_bucket, f"albums/{album_id}"):
+        print(f"Error: Album '{album_id}' not found.", file=sys.stderr)
+        sys.exit(1)
+        
+    paginator = client.get_paginator('list_objects_v2')
+    pages = paginator.paginate(Bucket=meta_bucket, Prefix=f"photos/{album_id}/")
+    
+    for page in pages:
+        if 'Contents' in page:
+            for obj in page['Contents']:
+                key = obj['Key']
+                prefix = f"photos/{album_id}/"
+                if key.startswith(prefix):
+                    photo_id = key[len(prefix):]
+                    client.delete_object(Bucket=photos_bucket, Key=f"photos/{photo_id}")
+                    client.delete_object(Bucket=meta_bucket, Key=key)
+                    
+    client.delete_object(Bucket=meta_bucket, Key=f"albums/{album_id}")
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] == '--help' or args[0] == '-h':
+        print("Usage: cloudphoto <command> [arguments]")
+        print("Commands:")
+        print("  --add-album <name>")
+        print("  --list-albums")
+        print("  --add-photo <album_id> <photo_name> <file_path>")
+        print("  --list-photos <album_id>")
+        print("  --delete-photo <album_id> <photo_id>")
+        print("  --delete-album <album_id>")
+        sys.exit(0 if not args else 1)
+        
+    command = args[0]
+    
+    if command == '--add-album':
+        if len(args) != 2:
+            print("Error: --add-album requires exactly 1 argument.", file=sys.stderr)
+            sys.exit(1)
+        add_album(args[1])
+    elif command == '--list-albums':
+        if len(args) != 1:
+            print("Error: --list-albums takes no arguments.", file=sys.stderr)
+            sys.exit(1)
+        list_albums()
+    elif command == '--add-photo':
+        if len(args) != 4:
+            print("Error: --add-photo requires exactly 3 arguments.", file=sys.stderr)
+            sys.exit(1)
+        add_photo(args[1], args[2], args[3])
+    elif command == '--list-photos':
+        if len(args) != 2:
+            print("Error: --list-photos requires exactly 1 argument.", file=sys.stderr)
+            sys.exit(1)
+        list_photos(args[1])
+    elif command == '--delete-photo':
+        if len(args) != 3:
+            print("Error: --delete-photo requires exactly 2 arguments.", file=sys.stderr)
+            sys.exit(1)
+        delete_photo(args[1], args[2])
+    elif command == '--delete-album':
+        if len(args) != 2:
+            print("Error: --delete-album requires exactly 1 argument.", file=sys.stderr)
+            sys.exit(1)
+        delete_album(args[1])
+    else:
+        print(f"Error: Unknown command '{command}'.", file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
